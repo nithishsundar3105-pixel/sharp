@@ -1,0 +1,109 @@
+name: BSC PairCreated Dumper
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  actions: write  # Needed to trigger re-runs via gh workflow run
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    # GitHub has a hard 6-hour (360m) timeout. Set to 350m so the cache
+    # step can save progress before the runner is killed.
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Restore checkpoint + parquet data from the previous run
+      - name: Restore previous progress
+        uses: actions/cache@v4
+        with:
+          path: |
+            checkpoint.json
+            data/
+          # Each run writes to its own cache key, restore-keys picks up
+          # the most recent previous run's cache.
+          key: bsc-dumper-${{ github.run_id }}
+          restore-keys: |
+            bsc-dumper-
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify API token
+        env:
+          ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
+        run: |
+          if [ -z "$ENVIO_API_TOKEN" ]; then
+            echo "ERROR: ENVIO_API_TOKEN is missing"
+            exit 1
+          fi
+          echo "ENVIO_API_TOKEN detected"
+
+      - name: Run Python script
+        env:
+          ENVIO_API_TOKEN: ${{ secrets.ENVIO_API_TOKEN }}
+        run: python src.py
+
+      # Upload final parquet as an artifact when the script completes
+      - name: Upload final data
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bsc-pair-created-data
+          path: data/logs.parquet
+          retention-days: 90
+
+      # Check if the script completed or was interrupted (timeout/manual cancel)
+      - name: Check completion status
+        id: check
+        if: always()
+        run: |
+          if [ -f checkpoint.json ]; then
+            echo "completed=false" >> "$GITHUB_OUTPUT"
+            echo "⏳ Script incomplete — checkpoint still exists"
+            cat checkpoint.json
+          else
+            echo "completed=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Script completed successfully"
+          fi
+
+      # Auto re-trigger if the script didn't complete
+      - name: Trigger next run if incomplete
+        if: always() && steps.check.outputs.completed == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ATTEMPT_FILE="data/.attempt"
+          if [ -f "$ATTEMPT_FILE" ]; then
+            ATTEMPT=$(cat "$ATTEMPT_FILE")
+          else
+            ATTEMPT=0
+          fi
+          ATTEMPT=$((ATTEMPT + 1))
+          mkdir -p data
+          echo "$ATTEMPT" > "$ATTEMPT_FILE"
+
+          # Guard against infinite re-run loops: stop after 20 attempts
+          if [ "$ATTEMPT" -ge 20 ]; then
+            echo "🛑 Reached 20 attempts — stopping auto-retry."
+            exit 0
+          fi
+
+          echo "🔄 Triggering next run (attempt $((ATTEMPT + 1)) / 20)..."
+          gh workflow run "${{ github.workflow }}" --ref "${{ github.ref }}"
